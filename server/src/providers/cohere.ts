@@ -32,6 +32,7 @@ function sanitizeCohereTools(tools?: ChatToolDefinition[]): ChatToolDefinition[]
 export class CohereProvider extends BaseProvider {
   readonly platform = 'cohere' as const;
   readonly name = 'Cohere';
+  override get apiBaseUrl(): string { return API_BASE; }
 
   async chatCompletion(
     apiKey: string,
@@ -44,7 +45,7 @@ export class CohereProvider extends BaseProvider {
       model: modelId,
       messages: flattenMessageContent(messages),
       temperature: options?.temperature,
-      max_tokens: resolveMaxTokens(this.platform, options?.max_tokens),
+      max_tokens: resolveMaxTokens(this.platform, options?.max_tokens, options?.contextBudget),
       top_p: options?.top_p,
       stop: options?.stop,
       tools: sanitizeCohereTools(options?.tools),
@@ -92,7 +93,7 @@ export class CohereProvider extends BaseProvider {
       model: modelId,
       messages: flattenMessageContent(messages),
       temperature: options?.temperature,
-      max_tokens: resolveMaxTokens(this.platform, options?.max_tokens),
+      max_tokens: resolveMaxTokens(this.platform, options?.max_tokens, options?.contextBudget),
       top_p: options?.top_p,
       stop: options?.stop,
       tools: sanitizeCohereTools(options?.tools),

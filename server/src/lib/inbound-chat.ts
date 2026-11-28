@@ -26,12 +26,18 @@ import {
   runFallbackLoop,
   setExhaustionHeaders,
   setFallbackHeaders,
+  REASONING_HOLD_MAX_MS,
   type AttemptRecord,
   type ExhaustionBody,
 } from './fallback-loop.js';
 import { routedViaValue } from './header-value.js';
 import { applyTokenBudget, tokenBudgetMessage } from './guardrails.js';
-import { contentToString } from './content.js';
+import {
+  contentToString,
+  estimateInputTokens,
+  messageHasImage,
+} from './content.js';
+import { routeOutputBudget } from './output-cap.js';
 import { normalizeMessageImages } from './image-normalize.js';
 import { repairToolArguments, toolSchemaMap } from './tool-args.js';
 import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValidationEnabled } from './tool-validate.js';
@@ -52,6 +58,8 @@ export interface InboundChatRequest {
   messages: ChatMessage[];
   stream: boolean;
   maxTokens?: number;
+  /** Output cap when the client asks for none (after the token budget check). */
+  defaultMaxTokens?: number;
   temperature?: number;
   topP?: number;
   stop?: string | string[];
@@ -84,22 +92,6 @@ export interface InboundChatWire {
   sendToolCalls?(res: Response, route: RouteResult, calls: ChatToolCall[]): void;
   finishStream(res: Response, result: InboundChatResult): void;
   sendStreamError?(res: Response, message: string): void;
-}
-
-function estimateTokens(messages: ChatMessage[]): number {
-  return messages.reduce((sum, message) => {
-    const text = contentToString(message.content);
-    const calls = (message.tool_calls ?? [])
-      .reduce((n, call) => n + call.function.name.length + call.function.arguments.length, 0);
-    return sum + Math.ceil((text.length + calls) / 4);
-  }, 0);
-}
-
-function hasImages(messages: ChatMessage[]): boolean {
-  return messages.some(message =>
-    Array.isArray(message.content)
-    && message.content.some(block =>
-      !!block && typeof block === 'object' && (block as { type?: string }).type === 'image_url'));
 }
 
 interface ResolvedPin {
@@ -181,14 +173,15 @@ export async function runInboundChat(
   // token budgets, payload limits, and upstream transfers all see the shrunk
   // bytes (see lib/image-normalize.ts). Mutates the image blocks in place.
   await normalizeMessageImages(input.messages);
-  const estimatedInputTokens = estimateTokens(input.messages);
+  const estimatedInputTokens = estimateInputTokens(input.messages, input.tools);
   const budget = applyTokenBudget(estimatedInputTokens, input.maxTokens);
   if (budget.rejection) {
     wire.sendError(res, 413, tokenBudgetMessage(budget.rejection), 'request_token_budget');
     return;
   }
+  const defaultMaxTokens = input.defaultMaxTokens ?? 1024;
   const maxTokens = input.maxTokens
-    ?? (budget.maxTokens != null ? Math.min(1024, budget.maxTokens) : 1024);
+    ?? (budget.maxTokens != null ? Math.min(defaultMaxTokens, budget.maxTokens) : defaultMaxTokens);
 
   let pin: ResolvedPin;
   try {
@@ -203,12 +196,13 @@ export async function runInboundChat(
   const wantsTools = (input.tools?.length ?? 0) > 0;
   // Lets the failover loop learn which models reject tool calls (#1230).
   state.wantsTools = wantsTools;
-  const imageRequest = hasImages(input.messages);
+  const imageRequest = messageHasImage(input.messages);
   // Capped reserve (#470); threaded to the router separately because it is an
   // exact count and must not be inflated by the context-window safety margin
   // (#956 review).
   const outputReserve = routingReserveTokens(maxTokens);
   const estimatedTotal = estimatedInputTokens + outputReserve;
+  state.estimatedTotalTokens = estimatedTotal;
   const schemas = toolSchemaMap(input.tools);
   let clientGone = false;
   const clientAbort = new AbortController();
@@ -236,6 +230,7 @@ export async function runInboundChat(
   await runFallbackLoop({
     state,
     attemptLog,
+    requireVision: imageRequest,
     logIdentity: { surface: 'inbound chat', requestedModel: input.model ?? 'auto' },
     clientGone: () => clientGone,
     route: () => {
@@ -263,7 +258,7 @@ export async function runInboundChat(
           route.apiKey,
           input.messages,
           route.modelId,
-          options,
+          { ...options, contextBudget: routeOutputBudget(route, estimatedInputTokens) },
         );
         const message = result.choices?.[0]?.message;
         let text = contentToString(message?.content ?? '');
@@ -364,6 +359,7 @@ export async function runInboundChat(
       let reasoning = '';
       let finishReason: string | null = null;
       let outputTokens = 0;
+      let upstreamUsage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
       const toolAcc = new Map<number, { id?: string; name: string; args: string; thoughtSignature?: string }>();
       let dialectMode: 'undecided' | 'passthrough' | 'dialect' = 'undecided';
       let heldText = '';
@@ -373,6 +369,7 @@ export async function runInboundChat(
       // invisibly, instead of locking the ladder on a blank reply. Flushed in
       // order (before the text/tool output) the moment the stream commits.
       let heldReasoning = '';
+      const attemptStart = Date.now();
       const commit = () => {
         if (committed) return;
         res.setHeader('X-Routed-Via', routedViaValue(route.platform, route.modelId));
@@ -390,7 +387,7 @@ export async function runInboundChat(
           route.apiKey,
           input.messages,
           route.modelId,
-          options,
+          { ...options, contextBudget: routeOutputBudget(route, estimatedInputTokens) },
         );
         for await (const chunk of stream) {
           if (clientGone) break;
@@ -398,6 +395,9 @@ export async function runInboundChat(
           if (anyChunk.error && !anyChunk.choices) {
             throw new Error(anyChunk.error.message ?? `in-band provider error from ${route.displayName}`);
           }
+          // Usage comes on its own choice-less frame or on the last choice
+          // frame, as on /chat/completions.
+          if (anyChunk.usage) upstreamUsage = anyChunk.usage;
           const choice = anyChunk.choices?.[0];
           if (!choice) continue;
           if (choice.finish_reason) finishReason = choice.finish_reason;
@@ -425,6 +425,8 @@ export async function runInboundChat(
           if (typeof deltaReasoning === 'string' && deltaReasoning) {
             reasoning += deltaReasoning;
             outputTokens += Math.ceil(deltaReasoning.length / 4);
+            // #1642: long reasoning with nothing sent yet: commit, then stream it live.
+            if (!committed && wire.sendReasoningDelta && Date.now() - attemptStart >= REASONING_HOLD_MAX_MS) commit();
             if (committed) {
               wire.sendReasoningDelta?.(res, route, deltaReasoning);
             } else {
@@ -488,9 +490,10 @@ export async function runInboundChat(
         // Opt-in schema verdict, before the tool calls are committed. Tool
         // calls are buffered to the end of the stream on this path, so a
         // tool-only turn has sent nothing yet and can still fail over. A turn
-        // that already streamed text is past its commit point — leave it
+        // that already streamed real text is past its commit point — leave it
         // alone rather than tearing down a stream the client is reading.
-        if (isToolArgumentValidationEnabled() && toolCalls.length > 0 && !committed) {
+        // Whitespace or an early reasoning commit (#1642) is not real text.
+        if (isToolArgumentValidationEnabled() && toolCalls.length > 0 && (!committed || !text.trim())) {
           const invalid = invalidToolCallReasons(toolCalls, schemas);
           if (invalid.length > 0) throw invalidToolArgumentsError(route.displayName, invalid);
         }
@@ -523,25 +526,27 @@ export async function runInboundChat(
           );
         }
 
+        const promptTokens = upstreamUsage?.prompt_tokens ?? estimatedInputTokens;
+        const completionTokens = upstreamUsage?.completion_tokens ?? outputTokens;
         const normalized: InboundChatResult = {
           route,
           text,
           reasoning,
           toolCalls,
           finishReason,
-          promptTokens: estimatedInputTokens,
-          completionTokens: outputTokens,
+          promptTokens,
+          completionTokens,
         };
         wire.finishStream(res, normalized);
-        recordUpstreamSuccess(route, estimatedInputTokens + outputTokens, state);
+        recordUpstreamSuccess(route, upstreamUsage?.total_tokens ?? promptTokens + completionTokens, state);
         if (pin.pinnedLabel == null) setStickyModel(input.messages, route.modelDbId, input.sessionId);
         logRequest(
           route.platform,
           route.modelId,
           route.keyId,
           'success',
-          estimatedInputTokens,
-          outputTokens,
+          promptTokens,
+          completionTokens,
           Date.now() - start,
           null,
           null,

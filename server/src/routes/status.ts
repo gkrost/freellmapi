@@ -1,12 +1,13 @@
 import { Router } from 'express';
 import type { Request, Response } from 'express';
 import type { Platform } from '@freellmapi/shared/types.js';
-import { getDb, getUnifiedApiKey } from '../db/index.js';
+import { getDb, getUnifiedApiKey, isKeyStoreDecryptable } from '../db/index.js';
 import { isEncryptionKeyInitialized } from '../lib/crypto.js';
 import { extractApiToken, timingSafeStringEqual } from './proxy.js';
 import { getProvider } from '../providers/index.js';
 import { getSoonestCooldownExpiry } from '../services/ratelimit.js';
 import { getQuotaStateForKeys } from '../services/provider-quota.js';
+import { visibleHealthError } from '../services/health.js';
 import {
   getQuotaForecast,
   LOW_BALANCE_THRESHOLD,
@@ -41,6 +42,7 @@ function isDbReachable(): boolean {
 statusRouter.get('/livez', (_req: Request, res: Response) => {
   const db = isDbReachable();
   const encryptionKey = isEncryptionKeyInitialized();
+  const storedKeysDecryptable = isKeyStoreDecryptable();
   const uptime_s = Math.floor(process.uptime());
   const version = openapiSpec.info.version;
 
@@ -54,7 +56,10 @@ statusRouter.get('/livez', (_req: Request, res: Response) => {
     return;
   }
 
-  res.json({ status: 'ok', version, uptime_s });
+  // A loaded key that cannot open the stored ciphertext leaves the instance
+  // just as unable to route as a missing key, but the process itself is fine.
+  // Report it without a 503 so a wrong key file cannot restart-loop a container.
+  res.json({ status: 'ok', version, uptime_s, stored_keys_decryptable: storedKeysDecryptable });
 });
 
 // GET /readyz — readiness. 200 when at least one upstream is serviceable right
@@ -146,15 +151,17 @@ providersRouter.get('/providers', (req: Request, res: Response) => {
 
   // Most recent probe error per platform (enabled keys, newest first).
   const errorRows = db.prepare(`
-    SELECT platform, last_health_error
+    SELECT platform, base_url, last_health_error
     FROM api_keys
     WHERE enabled = 1 AND last_health_error IS NOT NULL
     ORDER BY last_checked_at DESC
-  `).all() as Array<{ platform: string; last_health_error: string }>;
+  `).all() as Array<{ platform: string; base_url: string | null; last_health_error: string }>;
   const lastErrorByPlatform = new Map<string, string>();
   for (const row of errorRows) {
-    if (!lastErrorByPlatform.has(row.platform)) {
-      lastErrorByPlatform.set(row.platform, row.last_health_error);
+    // #1545: a never-probed provider's stored error is stale, not a failure.
+    const visible = visibleHealthError(row.platform, row.base_url, row.last_health_error);
+    if (visible && !lastErrorByPlatform.has(row.platform)) {
+      lastErrorByPlatform.set(row.platform, visible);
     }
   }
 

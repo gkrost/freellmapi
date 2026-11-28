@@ -7,25 +7,42 @@
 // The server sources live in this same repo (../../server). Keep these
 // relative imports in sync with the repo-root default in main.ts.
 import '../../server/src/env.js';
-import crypto from 'node:crypto';
+import tls from 'node:tls';
+import { X509Certificate } from 'node:crypto';
 import type { Server } from 'node:http';
 import { createApp } from '../../server/src/app.js';
 import { initDb, getDb, getUnifiedApiKey } from '../../server/src/db/index.js';
-import { restoreProxySettings, flushProxyCache } from '../../server/src/lib/proxy.js';
+import { restoreProxySettings, flushProxyCache, getProxyMode, getProxyUrl, isProxyActive } from '../../server/src/lib/proxy.js';
 import { startHealthChecker, checkAllKeys } from '../../server/src/services/health.js';
 import { startCatalogSync } from '../../server/src/services/catalog-sync.js';
 import { startCooldownProbe } from '../../server/src/services/cooldown-probe.js';
+import { startModelProbe } from '../../server/src/services/model-probe.js';
 import { startCustomModelSync } from '../../server/src/services/custom-model-sync.js';
-import { startBackupScheduler } from '../../server/src/services/backups.js';
+import { startBuiltinModelDiscovery } from '../../server/src/services/builtin-model-discovery.js';
+import { startBackupScheduler, createBackup } from '../../server/src/services/backups.js';
+import { isAutoUpdateCheckEnabled } from '../../server/src/routes/update.js';
 import { cleanupExpiredCooldowns } from '../../server/src/services/ratelimit.js';
 import { loadCacheFromDb } from '../../server/src/services/cache.js';
 import { startWakeDetect } from '../../server/src/lib/wake-detect.js';
 import { installProcessSafetyNet } from '../../server/src/lib/process-safety-net.js';
 import { installLogRedaction } from '../../server/src/lib/log-redaction.js';
-import { userCount, createUser, createSession } from '../../server/src/services/auth.js';
+import { desktopSessionToken } from '../../server/src/services/auth.js';
 import { NodeScheduler } from '../../server/src/lib/scheduler.js';
 
-export { getDb, getUnifiedApiKey };
+export { getDb, getUnifiedApiKey, isAutoUpdateCheckEnabled };
+
+// Desktop updater → a full dump before an update installs, listed on the
+// Backups page as "Pre-update". Returns the file it wrote.
+/** The forward proxy the server's own requests use right now, or '' — read
+ * by the updater before every check so it leaves through the same route
+ * (#1432). A Fetch Relay is not a proxy Chromium can speak, so it is skipped. */
+export function outboundProxyUrl(): string {
+  return isProxyActive() && getProxyMode() === 'forward' ? getProxyUrl() : '';
+}
+
+export function backupBeforeUpdate(): string {
+  return createBackup(getDb(), { source: 'pre-update' }).filename;
+}
 
 export interface StartOptions {
   dbPath: string;
@@ -34,9 +51,72 @@ export interface StartOptions {
   preferredPort: number;
 }
 
+// main.ts registers Electron's net.fetch here (see setCatalogFallbackFetch).
+export { setCatalogFallbackFetch } from '../../server/src/services/catalog-sync.js';
+
 export interface ServerHandle {
   server: Server;
   port: number;
+}
+
+/**
+ * True when a PEM certificate is outside its validity window at `now`. An
+ * entry that cannot be parsed counts as valid: only provably dead ones go.
+ */
+export function isCertificateOutOfDate(pem: string, now: number = Date.now()): boolean {
+  try {
+    const cert = new X509Certificate(pem);
+    const from = Date.parse(cert.validFrom);
+    const to = Date.parse(cert.validTo);
+    return (Number.isFinite(to) && to < now) || (Number.isFinite(from) && from > now);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Trust the OS certificate store for outbound TLS, on top of Node's bundled
+ * roots (#1373). Antivirus that scans HTTPS (Kaspersky, ESET, Avast, …) and
+ * corporate TLS inspection re-sign traffic with a root they install into the
+ * Windows/macOS store. Browsers trust it; Node's fetch only knows its bundled
+ * list, so every provider call failed with a bare "fetch failed"
+ * (SELF_SIGNED_CERT_IN_CHAIN). Desktop only: the server image keeps Node's
+ * default and can opt in with NODE_USE_SYSTEM_CA=1. Best effort — a runtime
+ * without these APIs (Node < 22.19) keeps the default behaviour.
+ *
+ * Expired and not-yet-valid certificates are left out (#2041). On Windows,
+ * Node also reads the "CA" (intermediate) stores and does not check dates,
+ * so the list can hold certificates Windows cached long ago, such as the
+ * ISRG Root X2 cross-signed by X1 that expired on 15 Sep 2025. Electron's
+ * Node uses BoringSSL, which can pick that certificate as the issuer even
+ * when a valid one with the same name is also trusted, and then rejects the
+ * chain: Let's Encrypt "Y" chains (… ← Root YE ← ISRG Root X2) failed with
+ * CERT_HAS_EXPIRED. A certificate outside its validity window can never
+ * complete a chain, so dropping it removes nothing that could ever work.
+ */
+export function trustSystemCertificates(
+  tlsModule: Pick<typeof tls, 'getCACertificates' | 'setDefaultCACertificates'> = tls,
+  now: number = Date.now(),
+): number {
+  try {
+    if (typeof tlsModule.getCACertificates !== 'function' || typeof tlsModule.setDefaultCACertificates !== 'function') return 0;
+    const system = tlsModule.getCACertificates('system');
+    if (system.length === 0) return 0;
+    // 'default' is the bundled roots plus NODE_EXTRA_CA_CERTS.
+    const merged = [...new Set([...tlsModule.getCACertificates('default'), ...system])];
+    const usable = merged.filter((pem) => !isCertificateOutOfDate(pem, now));
+    tlsModule.setDefaultCACertificates(usable);
+    const trusted = system.filter((pem) => !isCertificateOutOfDate(pem, now)).length;
+    const skipped = merged.length - usable.length;
+    console.log(
+      `[tls] trusting ${trusted} certificate(s) from the OS store` +
+        (skipped > 0 ? `, skipped ${skipped} expired or not yet valid` : ''),
+    );
+    return trusted;
+  } catch (err) {
+    console.warn(`[tls] could not load the OS certificate store: ${(err as Error)?.message ?? err}`);
+    return 0;
+  }
 }
 
 // This function mirrors the boot sequence of server/src/index.ts — every
@@ -97,6 +177,7 @@ export async function startServer(opts: StartOptions): Promise<ServerHandle> {
   // the URL saved in the settings table is ignored on every restart and the
   // outbound proxy fields appear empty until re-saved.
   restoreProxySettings();
+  trustSystemCertificates();
   // Rehydrate the persisted response cache, same as server/src/index.ts. The
   // desktop app is restarted far more often than a server (every quit, every
   // update), so without this the cache is effectively never warm here.
@@ -110,8 +191,10 @@ export async function startServer(opts: StartOptions): Promise<ServerHandle> {
   startHealthChecker(scheduler);
   startCatalogSync(scheduler);
   startCooldownProbe(scheduler);
+  startModelProbe(scheduler);
   startBackupScheduler(scheduler);
   startCustomModelSync(getDb(), scheduler);
+  startBuiltinModelDiscovery(getDb(), scheduler);
   // Post-sleep recovery — the menu-bar app on a laptop is the canonical
   // lid-close case: flush pooled sockets and force-re-probe every key so the
   // first request after wake doesn't ride a dead connection or a pre-sleep
@@ -134,11 +217,7 @@ export async function startServer(opts: StartOptions): Promise<ServerHandle> {
 // The dashboard window authenticates as a hidden machine user. The password
 // is random and never shown — sessions are minted directly against the DB.
 export function ensureSessionToken(): string {
-  if (userCount() === 0) {
-    createUser('desktop@localhost', crypto.randomBytes(24).toString('hex'));
-  }
-  const first = getDb().prepare('SELECT id FROM users ORDER BY id ASC LIMIT 1').get() as { id: number };
-  return createSession(first.id);
+  return desktopSessionToken();
 }
 
 async function listenWithScan(

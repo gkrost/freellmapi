@@ -9,27 +9,34 @@ import type {
   ChatToolChoice,
   ChatContentBlock,
 } from '@freellmapi/shared/types.js';
-import { routeRequest, resolveModelGroupCandidates, resolveRoutingChain, resolveStickyPreference, routingReserveTokens, type RouteResult, type ResolvedChain, type ChainRow } from '../services/router.js';
-import { getSetting, getUnifiedApiKey } from '../db/index.js';
-import { contentToString } from '../lib/content.js';
+import { routeRequest, resolveModelGroupCandidates, resolveRoutingChain, resolveStickyPreference, routingReserveTokens, failureAttributionFor, type RouteResult, type ResolvedChain, type ChainRow } from '../services/router.js';
+import { getDb, getSetting } from '../db/index.js';
+import { resolveAuth, prependSystemPrompt, invalidApiKeyMessage, type ResolvedAuth } from '../lib/system-prompt.js';
+import { maybeInjectSystemDate } from '../lib/system-date.js';
+import { contentToString, estimateInputTokens } from '../lib/content.js';
+import { checkVisionCapacity } from '../lib/vision-gate.js';
+import { routeOutputBudget } from '../lib/output-cap.js';
 import { resolveTaskType } from '../lib/task-type.js';
 import { repairToolArguments, toolSchemaMap } from '../lib/tool-args.js';
 import { invalidToolArgumentsError, invalidToolCallReasons, isToolArgumentValidationEnabled } from '../lib/tool-validate.js';
-import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker } from '../lib/tool-call-rescue.js';
+import { rescueInlineToolCalls, startsWithDialectMarker, couldBecomeDialectMarker, containsDialectMarker, startsWithJsonToolCallShape, couldBecomeJsonToolCallShape, indexOfDialectMarker, partialDialectMarkerTail } from '../lib/tool-call-rescue.js';
 import { sanitizeProviderErrorMessage } from '../lib/error-redaction.js';
 import { convertDocumentBlock, documentRejectionMessage } from '../lib/anthropic-documents.js';
 import { isClientAbortError, newClientAbortError, newHedgeAbortError, isUpstreamClassificationOutput } from '../lib/error-classify.js';
 import { logRequest } from '../lib/request-log.js';
-import { extractApiToken, timingSafeStringEqual, getStickyModel, setStickyModel } from './proxy.js';
-import { runFallbackLoop, newFallbackState, fallbackRoutingTokens, recordUpstreamSuccess, type ExhaustionBody, setFallbackHeaders, setExhaustionHeaders, type AttemptRecord, type FallbackState } from '../lib/fallback-loop.js';
+import { extractApiToken, getStickyModel, setStickyModel, providerSafeStop, sessionIdentityMessages } from './proxy.js';
+import { runFallbackLoop, newFallbackState, fallbackRoutingTokens, recordUpstreamSuccess, type ExhaustionBody, setFallbackHeaders, setExhaustionHeaders, type AttemptRecord, type FallbackState, REASONING_HOLD_MAX_MS } from '../lib/fallback-loop.js';
 import { routedViaValue } from '../lib/header-value.js';
+import { startStreamKeepalive, streamKeepaliveMs } from '../lib/stream-keepalive.js';
 import { applyTokenBudget, tokenBudgetMessage } from '../lib/guardrails.js';
-import { resolveAnthropicModel, claudeFamilyDiscoveryEntries } from '../services/anthropic-map.js';
+import { resolveAnthropicModel, classifyClaudeFamily, claudeFamilyDiscoveryEntries } from '../services/anthropic-map.js';
 import { isUnifyEnabled, getModelGroups, resolveRequestedIdForDispatch } from '../services/model-groups.js';
 import type { ReasoningEffort } from '../lib/sampling-params.js';
 import { buildModelListing } from '../services/model-listing.js';
 import { compressRequest, formatCompressionHeader } from '../services/compression/pipeline.js';
 import { normalizeMessageImages } from '../lib/image-normalize.js';
+import { maybeServeAnthropicWebSearch, serverToolUseToText, webSearchResultToText } from '../lib/anthropic-web-search.js';
+import { applyDecisionRouting, routingStrategyHeader } from '../services/routing-decision.js';
 
 // Anthropic-compatible Messages API (`POST /v1/messages`). This is a thin
 // translation layer over the SAME router/fallback/analytics machinery the
@@ -85,6 +92,7 @@ const anthropicToolSchema = z.object({
 const anthropicToolChoiceSchema = z.object({
   type: z.enum(['auto', 'any', 'tool', 'none']),
   name: z.string().optional(),
+  disable_parallel_tool_use: z.boolean().optional(),
 }).passthrough();
 
 const messagesSchema = z.object({
@@ -159,6 +167,72 @@ interface AnthropicMessageResponse {
   stop_reason: AnthropicStopReason;
   stop_sequence: string | null;
   usage: { input_tokens: number; output_tokens: number };
+  // Classifier results (#1589, #2011): the routed provider's own results,
+  // unchanged, or the "unsupported" status when the client asked for the
+  // review and no provider answered. See safeguardResultsFor. Never a verdict.
+  safeguard_results?: unknown;
+}
+
+// Anthropic compatibility metadata a `/v1/messages` caller may carry (#1589):
+// Claude Code sends its auto-mode classifier state as the `safeguards`
+// request field plus an `anthropic-beta` header. Both are opaque to this
+// gateway. Preserve them as internal metadata for a future native adapter;
+// current OpenAI-compatible adapters intentionally do not forward either.
+export interface AnthropicCompatMetadata {
+  safeguards?: unknown;
+  anthropicBeta?: string;
+}
+
+export function extractAnthropicCompat(
+  body: Record<string, unknown>,
+  headers: Record<string, string | string[] | undefined>,
+): AnthropicCompatMetadata {
+  const out: AnthropicCompatMetadata = {};
+  if (body.safeguards !== undefined) out.safeguards = body.safeguards;
+  const beta = headers['anthropic-beta'];
+  const value = Array.isArray(beta) ? beta.join(', ') : beta;
+  if (typeof value === 'string' && value.length > 0) out.anthropicBeta = value;
+  return out;
+}
+
+// Claude Code's auto mode asks the server to review tool calls with a
+// `safeguards` entry of this type (#2011). The reply carries a
+// `safeguard_results` entry of the same type.
+export const AUTO_MODE_SAFEGUARD_TYPE = 'dangerous_tool_use';
+
+/** True when the request asks the server to run auto mode's tool-call review. */
+export function requestsAutoModeReview(compat: AnthropicCompatMetadata | undefined): boolean {
+  const safeguards = compat?.safeguards;
+  return Array.isArray(safeguards) && safeguards.some(
+    (entry) => typeof entry === 'object' && entry !== null
+      && (entry as { type?: unknown }).type === AUTO_MODE_SAFEGUARD_TYPE,
+  );
+}
+
+/**
+ * The `safeguard_results` value to send back, or undefined to omit it (#2011).
+ *
+ * Upstream results, when a provider sends any, go back unchanged (#1589).
+ * Otherwise, when Claude Code asked for the review, the answer is the
+ * protocol's own "this server does not run the review" status:
+ * `{type: 'dangerous_tool_use', status: {type: 'unsupported'}}`. That is a
+ * true statement about this gateway: the routed models are not Anthropic's
+ * and no Anthropic review runs here. It is not a verdict. Claude Code reads it
+ * as "the API answered unsupported" and checks the session's actions with its
+ * own classifier requests, which also come through this gateway. It never
+ * marks an action as reviewed.
+ */
+export function safeguardResultsFor(
+  compat: AnthropicCompatMetadata | undefined,
+  upstream: unknown,
+): unknown {
+  if (upstream !== undefined) return upstream;
+  if (!requestsAutoModeReview(compat)) return undefined;
+  return [{ type: AUTO_MODE_SAFEGUARD_TYPE, status: { type: 'unsupported' } }];
+}
+
+function withSafeguardResults(value: unknown): { safeguard_results?: unknown } {
+  return value === undefined ? {} : { safeguard_results: value };
 }
 
 function sendError(res: Response, status: number, errorType: string, message: string): void {
@@ -192,6 +266,9 @@ function sendExhaustion(res: Response, body: ExhaustionBody): void {
       message: body.message,
       ...(body.code ? { code: body.code } : {}),
       ...(body.retryAtMs != null ? { retryAtMs: body.retryAtMs } : {}),
+      // Same additive block-cause fields the OpenAI-shaped surfaces carry.
+      ...(body.cause ? { cause: body.cause } : {}),
+      ...(body.causeDetail ? { cause_detail: body.causeDetail } : {}),
     },
   });
 }
@@ -201,14 +278,18 @@ function newMessageId(): string {
 }
 
 // ── Auth (shared with the OpenAI route) ─────────────────────────────────────
-function authenticate(req: Request, res: Response): boolean {
+// Resolves both credential kinds (#411): the unified key behaves exactly as
+// before; a client-profile key (sk-cp-*) authenticates inference only and
+// carries its server-enforced system prompt. A disabled/unknown profile fails
+// like a bad key so a revoked client learns nothing extra.
+function authenticate(req: Request, res: Response): ResolvedAuth | null {
   const token = extractApiToken(req);
-  const unifiedKey = getUnifiedApiKey();
-  if (!token || !timingSafeStringEqual(token, unifiedKey)) {
-    sendError(res, 401, 'authentication_error', 'Invalid API key');
-    return false;
+  const auth = resolveAuth(token);
+  if (!auth) {
+    sendError(res, 401, 'authentication_error', invalidApiKeyMessage(token));
+    return null;
   }
-  return true;
+  return auth;
 }
 
 // ── Request translation: Anthropic → internal (OpenAI-shaped) ───────────────
@@ -324,6 +405,13 @@ function convertRequest(input: AnthropicRequest): ConvertedRequest {
           tool_call_id: String((block as any).tool_use_id ?? ''),
           content: flattenToolResult((block as any).content),
         });
+      } else if (type === 'server_tool_use') {
+        // A replayed web search (ours, or real Anthropic's): the routed model
+        // has no server tool, so the search and its results come back as text.
+        const note = serverToolUseToText(block as any);
+        if (note) textParts.push(note);
+      } else if (type === 'web_search_tool_result') {
+        textParts.push(webSearchResultToText(block as any));
       } else if (type === 'document') {
         // A document that is already text costs nothing to inline. One that
         // needs decoding cannot be served by any provider here, and dropping
@@ -372,10 +460,6 @@ function convertRequest(input: AnthropicRequest): ConvertedRequest {
     wantsTools: (tools?.length ?? 0) > 0,
     documentRejections,
   };
-}
-
-function estimateTokens(messages: ChatMessage[]): number {
-  return messages.reduce((sum, m) => sum + Math.ceil(contentToString(m.content).length / 4), 0);
 }
 
 // Model resolution (Claude family → auto | pinned catalog model) lives in
@@ -444,13 +528,22 @@ function rescuedToToolCalls(
   }));
 }
 
+// Requests carrying a web_search server tool are served through the search
+// loop (lib/anthropic-web-search.ts) when a search key exists; it re-enters
+// handleMessages once per model turn. Everything else goes straight through.
 anthropicRouter.post('/messages', async (req: Request, res: Response) => {
+  if (await maybeServeAnthropicWebSearch(handleMessages, req, res)) return;
+  await handleMessages(req, res);
+});
+
+export async function handleMessages(req: Request, res: Response): Promise<void> {
   const start = Date.now();
-  if (!authenticate(req, res)) return;
+  const auth = authenticate(req, res);
+  if (!auth) return;
 
   const parsed = messagesSchema.safeParse(req.body);
   if (!parsed.success) {
-    const detail = parsed.error.errors
+    const detail = parsed.error.issues
       .map(e => (e.path.length ? `${e.path.join('.')}: ${e.message}` : e.message))
       .slice(0, 5).join(', ');
     console.warn(`[anthropic] 400 invalid /v1/messages request: ${detail}`);
@@ -489,11 +582,22 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
   // RAW wire body, and normalization mutates urls in place keeping the blocks
   // (and any cache_control on them) intact — neither is disturbed.
   await normalizeMessageImages(messages);
+  // Same up-front vision gate as /v1/chat/completions and /v1/responses: an
+  // image anywhere in the conversation (Claude Code re-sends screenshots in
+  // history on every follow-up turn) needs a routable vision model, else a
+  // clear 422 instead of a 429 "All models exhausted" (#2061, #2062).
+  const noVisionMessage = hasImage ? checkVisionCapacity(messages, 'anthropic messages') : null;
+  if (noVisionMessage) {
+    res.status(422).json({ type: 'error', error: { type: 'invalid_request_error', message: noVisionMessage, code: 'no_vision_model' } });
+    return;
+  }
   const systemHasCacheControl = Array.isArray(body.system)
     && body.system.some(block => block && typeof block === 'object' && 'cache_control' in block);
   const messageHasCacheControl = body.messages.some(message =>
     Array.isArray(message.content)
     && message.content.some(block => block && typeof block === 'object' && 'cache_control' in block));
+  // Session identity before compression can rewrite the first user turn (#1889).
+  const sessionMessages = sessionIdentityMessages(messages);
   const compressionResult = compressRequest(messages, {
     header: req.headers['x-freellm-compress'],
     tools,
@@ -505,7 +609,17 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
   messages = compressionResult.messages;
   res.setHeader('X-FreeLLM-Compress', formatCompressionHeader(compressionResult));
 
-  const estimatedInputTokens = estimateTokens(messages);
+  // Opt-in system date (#1931): injected after compression and behind any
+  // client-profile enforced prompt. Skipped if caller already states the date.
+  messages = maybeInjectSystemDate(messages, { tools });
+
+  // Server-enforced system prompt (#411): injected AFTER compression so it is
+  // never compressed away, and FIRST in the list so a caller-supplied system
+  // turn follows it and cannot override it. Neutral no-op for the unified key
+  // and for profiles without a prompt.
+  messages = prependSystemPrompt(messages, auth.systemPrompt);
+
+  const estimatedInputTokens = estimateInputTokens(messages, tools);
   const imageCount = messages.reduce((n, m) =>
     n + (Array.isArray(m.content) ? m.content.filter(b => (b as any)?.type === 'image_url').length : 0), 0);
 
@@ -520,8 +634,24 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
   const max_tokens = clientMaxTokens
     ?? (budgetCheck.maxTokens != null ? Math.min(DEFAULT_MAX_TOKENS, budgetCheck.maxTokens) : DEFAULT_MAX_TOKENS);
 
+  // #1589: keep the caller's classifier metadata with the request through
+  // the routing loop. OpenAI-compatible adapters never serialize it into the
+  // outbound body (strict upstreams 400 on unknown fields); it travels only
+  // as request metadata, for a future Anthropic-native adapter to forward.
+  const anthropicCompat = extractAnthropicCompat(
+    body as unknown as Record<string, unknown>,
+    req.headers as Record<string, string | string[] | undefined>,
+  );
+
   const completionOptions = {
     temperature, max_tokens, top_p, top_k: body.top_k ?? undefined, tools, tool_choice,
+    ...(anthropicCompat.safeguards !== undefined || anthropicCompat.anthropicBeta !== undefined
+      ? { anthropicCompat }
+      : {}),
+    // tool_choice.disable_parallel_tool_use is OpenAI's parallel_tool_calls: false.
+    parallel_tool_calls: body.tool_choice?.disable_parallel_tool_use ? false : undefined,
+    // OpenAI's `stop`, capped the same way /v1/chat/completions caps it.
+    stop: body.stop_sequences?.length ? providerSafeStop(body.stop_sequences) : undefined,
     // Native `thinking: {type, budget_tokens}` → the same internal knob the
     // OpenAI surface's reasoning_effort feeds; absent when the client sent none.
     reasoning_effort: effortFromAnthropicThinking(body.thinking),
@@ -537,7 +667,28 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
   // haiku/default → auto | a pinned catalog model). A concrete catalog id pins
   // directly. `pinned` drives the analytics requested-model label.
   const resolved = resolveAnthropicModel(routedModel);
-  const pinnedModelId = resolved.pinned ? (body.model ?? null) : null;
+
+  // A non-Claude id that resolveAnthropicModel could not pin to an enabled
+  // catalog row used to fall through to plain auto, so an unrelated model
+  // answered with the requested id echoed back (#2090). Resolve it the way
+  // /v1/chat/completions does: a unified group id (canonical slug,
+  // `platform:model_id`) routes strictly over its group, anything else is a
+  // 404. Claude-family aliases keep their auto fallback.
+  const explicitId = routedModel?.trim();
+  let explicitGroupChain: ChainRow[] | undefined;
+  if (!resolved.pinned && explicitId && !isAutoModel(explicitId) && classifyClaudeFamily(explicitId) === null) {
+    const dispatch = isUnifyEnabled() ? resolveRequestedIdForDispatch(explicitId, getModelGroups()) : null;
+    const chain = dispatch?.memberDbIds.length ? resolveModelGroupCandidates(dispatch.memberDbIds, dispatch.demotedDbIds) : [];
+    if (chain.length === 0) {
+      const inCatalog = !!dispatch?.memberDbIds.length
+        || !!getDb().prepare('SELECT 1 FROM models WHERE model_id = ? LIMIT 1').get(explicitId);
+      const reason = inCatalog ? 'is disabled' : 'is not in the catalog';
+      sendError(res, 404, 'not_found_error', `Model '${explicitId}' ${reason}. Use 'auto' (or omit the 'model' field) to auto-route, or call /v1/models for the available list.`);
+      return;
+    }
+    explicitGroupChain = chain;
+  }
+  const pinnedModelId = resolved.pinned || explicitGroupChain ? (body.model ?? null) : null;
 
   // Named `auto:<profile>` chains (and plain `auto`) must go through the same
   // resolver as /v1/chat/completions. resolveAnthropicModel treats unknown ids
@@ -579,12 +730,16 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
   //
   // Only the pinned paths change. A Claude family alias mapped to 'auto' (the
   // default for opus/sonnet/haiku/default) resolves to no model at all and
-  // keeps auto-routing over the full chain exactly as before.
-  let groupChain: ChainRow[] | undefined;
+  // keeps auto-routing over the full chain exactly as before. A tier selector
+  // (`tier:pro|mid|normal`) resolves to the tier's whole enabled pool and
+  // routes over it as a chain, so the tier acts as a capability band the
+  // router scores inside — failover stays within the band instead of falling
+  // off to an unrelated model.
+  let groupChain: ChainRow[] | undefined = explicitGroupChain;
   // Sticky scope for a group-pinned request: bucket by the pinned catalog id so
   // the session prefers its last successful provider of THIS model without
   // leaking affinity across groups. Undefined for auto (the global scope).
-  let stickyScope: string | undefined;
+  let stickyScope: string | undefined = explicitGroupChain ? explicitId : undefined;
   if (resolved.modelId) {
     const dispatch = isUnifyEnabled() ? resolveRequestedIdForDispatch(resolved.modelId, getModelGroups()) : null;
     const members = dispatch?.memberDbIds ?? null;
@@ -598,6 +753,16 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
         stickyScope = resolved.modelId;
       }
     }
+  } else if (resolved.tierDbIds && resolved.tierDbIds.length > 0) {
+    const chain = resolveModelGroupCandidates(resolved.tierDbIds);
+    if (chain.length > 0) {
+      groupChain = chain;
+      // Scoped per tier, not per model: a session on tier:sonnet keeps its
+      // provider affinity when the operator re-points the family at another
+      // tier selector only if the scope follows the tier. Use the family's
+      // first tier id — stable per tier selector, distinct from any model id.
+      stickyScope = `tier:${resolved.tierDbIds[0]}`;
+    }
   }
 
   let preferredModel = resolved.preferredModelDbId;
@@ -605,11 +770,11 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
     // The strict chain already fixes the model; the only preference left is
     // which member served this session last. Passing a non-member would make
     // routeRequest splice an off-group model into the chain and break the pin.
-    const sticky = getStickyModel(messages, sessionId, stickyScope);
+    const sticky = getStickyModel(sessionMessages, sessionId, stickyScope);
     preferredModel = (sticky != null && groupChain.some(r => r.model_db_id === sticky)) ? sticky : undefined;
   }
   if (preferredModel == null && !groupChain) {
-    preferredModel = resolveStickyPreference(getStickyModel(messages, sessionId, strategyKey), resolvedChain?.chain);
+    preferredModel = resolveStickyPreference(getStickyModel(sessionMessages, sessionId, strategyKey), resolvedChain?.chain);
   }
 
   // Thin adapter over the shared fallback loop (lib/fallback-loop.ts): the
@@ -622,6 +787,7 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
   const state = newFallbackState();
   // Lets the failover loop learn which models reject tool calls (#1230).
   state.wantsTools = wantsTools;
+  state.estimatedTotalTokens = estimatedTotal;
   const attemptLog: AttemptRecord[] = [];
   // Client-disconnect fan-out: the flag stops the loop before the NEXT
   // attempt; the AbortController (threaded to the provider as
@@ -634,22 +800,32 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
   // Fallback-v2 hedging: the loop aborts this controller (via abortInFlight)
   // when the wall-clock retry budget expires mid-attempt, canceling the
   // in-flight upstream instead of waiting for a stalled attempt to time out.
-  const hedgeAbort = new AbortController();
+  // `let`: abortInFlight aborts only the in-flight attempt and replaces the
+  // controller, so a silent-window failover gets a fresh signal (#1960).
+  let hedgeAbort = new AbortController();
   res.on('close', () => {
     if (!res.writableEnded) {
       clientGone = true;
       clientAbort.abort(newClientAbortError());
     }
   });
-  const dispatchOptions = { ...completionOptions, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]) };
+
+  // Decision routing (#1354): with the 'decision' strategy on, a decision
+  // model picks which preset (Smartest / Fastest / Balanced / Most reliable)
+  // this turn routes with. Skipped when the client pinned a model or the
+  // conversation is sticky to one. Any doubt routes as Balanced.
+  const routingPick = await applyDecisionRouting(messages, { pinned: pinnedModelId != null || preferredModel != null, preset: resolvedChain?.strategyOverride, signal: clientAbort.signal });
+  if (routingPick && !res.headersSent) res.setHeader('X-FreeLLM-Routing-Strategy', routingStrategyHeader(routingPick));
 
   await runFallbackLoop({
     maxRetries: MAX_RETRIES,
     state,
     attemptLog,
+    requireVision: hasImage,
     logIdentity: { surface: 'anthropic messages', requestedModel },
     clientGone: () => clientGone,
-    abortInFlight: () => hedgeAbort.abort(newHedgeAbortError()),
+    abortInFlight: () => { hedgeAbort.abort(newHedgeAbortError()); hedgeAbort = new AbortController(); },
+    streaming: stream === true,
     route: () => {
       // Task-type routing (#1127): same header/derivation as /chat/completions.
       const taskType = resolveTaskType(req, tools, messages);
@@ -657,14 +833,17 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
       // size latched onto state so the existing size gates in router.ts skip
       // low-TPM / small-context models on retry.
       const routingTotal = fallbackRoutingTokens(state, estimatedTotal, outputReserve);
-      return routeRequest(routingTotal, state.skipKeys.size > 0 ? state.skipKeys : undefined, preferredModel, hasImage, wantsTools, state.skipModels.size > 0 ? state.skipModels : undefined, groupChain ?? resolvedChain?.chain, false, state.skipPlatforms.size > 0 ? state.skipPlatforms : undefined, outputReserve, taskType);
+      return routeRequest(routingTotal, state.skipKeys.size > 0 ? state.skipKeys : undefined, preferredModel, hasImage, wantsTools, state.skipModels.size > 0 ? state.skipModels : undefined, groupChain ?? resolvedChain?.chain, false, state.skipPlatforms.size > 0 ? state.skipPlatforms : undefined, outputReserve, taskType, resolvedChain?.strategyOverride);
     },
     dispatch: async (route, attempt, dispatchCtx) => {
+      const contextBudget = routeOutputBudget(route, estimatedInputTokens);
+      // Signal composed per attempt: hedgeAbort is replaced after each abort.
+      const routeOptions = { ...completionOptions, signal: AbortSignal.any([clientAbort.signal, hedgeAbort.signal]), contextBudget };
       if (stream) {
         try {
-          await streamCompletion(res, route, messages, dispatchOptions, {
+          await streamCompletion(res, route, messages, routeOptions, {
             start, attempt, attemptLog, clientGone: () => clientGone, requestedModel, estimatedInputTokens, tools, pinnedModelId,
-            sessionId, pinned: resolved.pinned, stickyScope, strategyKey, disarmHedge: dispatchCtx.disarmHedge, state,
+            sessionId, sessionMessages, pinned: resolved.pinned, stickyScope, strategyKey, disarmHedge: dispatchCtx.disarmHedge, state,
           });
           return 'done';
         } catch (err: any) {
@@ -675,7 +854,7 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
         }
       }
 
-      const result = await route.provider.chatCompletion(route.apiKey, messages, route.modelId, dispatchOptions);
+      const result = await route.provider.chatCompletion(route.apiKey, messages, route.modelId, routeOptions);
       const respMsg = result.choices?.[0]?.message;
       const respText = contentToString(respMsg?.content ?? '');
       let respToolCalls = respMsg?.tool_calls ?? [];
@@ -745,7 +924,7 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
       // Remember this model for the rest of the auto-routed session. A pin used
       // to make this a no-op (the pin fixed the model); a group pin still has a
       // provider choice to remember, recorded under the group's own scope.
-      if (!resolved.pinned || stickyScope) setStickyModel(messages, route.modelDbId, sessionId, stickyScope ?? strategyKey);
+      if (!resolved.pinned || stickyScope) setStickyModel(sessionMessages, route.modelDbId, sessionId, stickyScope ?? strategyKey);
 
       const anthropicResponse: AnthropicMessageResponse = {
         id: newMessageId(),
@@ -756,6 +935,10 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
         stop_reason: mapStopReason(result.choices?.[0]?.finish_reason ?? null, respToolCalls.length > 0),
         stop_sequence: null,
         usage: { input_tokens: promptTokens, output_tokens: completionTokens },
+        // #1589/#2011: upstream classifier results unchanged; else, when the
+        // client asked for the review, the protocol's "unsupported" status.
+        // Never a verdict.
+        ...withSafeguardResults(safeguardResultsFor(anthropicCompat, result.safeguard_results)),
       };
 
       res.setHeader('X-Routed-Via', routedViaValue(route.platform, route.modelId));
@@ -765,7 +948,7 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
       return 'done';
     },
     logFailure: (route, err) => {
-      logRequest(route.platform, route.modelId, route.keyId, 'error', estimatedInputTokens, 0, Date.now() - start, sanitizeProviderErrorMessage(err.message), null, pinnedModelId, null, 'http');
+      logRequest(route.platform, route.modelId, route.keyId, 'error', estimatedInputTokens, 0, Date.now() - start, sanitizeProviderErrorMessage(err.message), null, pinnedModelId, null, 'http', failureAttributionFor(err));
     },
     onFatal: (route, err, attempt) => {
       setFallbackHeaders(res, attempt, attemptLog);
@@ -780,7 +963,7 @@ anthropicRouter.post('/messages', async (req: Request, res: Response) => {
       sendExhaustion(res, exhaustion);
     },
   });
-});
+}
 
 // Thrown by streamCompletion once the SSE response is underway, so the outer
 // loop knows the request is finished (honestly errored mid-stream) and must
@@ -797,6 +980,8 @@ interface StreamCtx {
   tools?: ChatToolDefinition[];
   pinnedModelId: string | null;
   sessionId?: string;
+  /** Pre-compression messages that key the sticky session (#1889). */
+  sessionMessages: ChatMessage[];
   pinned: boolean;
   // Sticky bucket for a group-pinned request; undefined for auto routing.
   stickyScope?: string;
@@ -829,6 +1014,11 @@ async function streamCompletion(
   let nextIndex = 0;
   let outputChars = 0;
   let upstreamFinish: string | null = null;
+  let upstreamUsage: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number } | undefined;
+  // #1589: classifier results arriving on a stream chunk, carried to
+  // message_delta.delta verbatim (#2011 moved them into `delta`).
+  let upstreamSafeguardResults: unknown;
+  let sawSafeguardResults = false;
   const toolAcc = new Map<number, { id?: string; name: string; args: string; thought_signature?: string }>();
 
   // Inline-dialect hold window (#231): the first text is held until it either
@@ -840,14 +1030,18 @@ async function streamCompletion(
   // committed on the first non-empty text and had no dialect rescue at all).
   let dialectMode: 'undecided' | 'passthrough' | 'dialect' = 'undecided';
   let heldText = '';
+  // #2117: tool requests also hold an answer that opens like a JSON tool call
+  // (dialect 4), and keep watching for a dialect marker after prose has been
+  // streamed. Without this, "I'll create the file.\n<tool_call>…" or a bare
+  // {"name":"Write",…} reached Claude Code as text with stop_reason end_turn,
+  // so it reported the task done and ran nothing.
+  const toolNames = new Set((ctx.tools ?? []).map(t => t.function.name));
+  const hasTools = toolNames.size > 0;
+  let passthroughTail = ''; // possible start of a marker, held until the next chunk
 
   const ensureMessageStart = () => {
     if (messageStarted) return;
-    res.setHeader('Content-Type', 'text/event-stream');
-    res.setHeader('Cache-Control', 'no-cache');
-    res.setHeader('Connection', 'keep-alive');
-    res.setHeader('X-Routed-Via', routedViaValue(route.platform, route.modelId));
-    setFallbackHeaders(res, ctx.attempt, ctx.attemptLog);
+    sendSseHeaders();
     // Committed: the answer is on its way, so the retry budget must no longer
     // cancel this attempt (it could not fail over now anyway).
     ctx.disarmHedge();
@@ -862,6 +1056,37 @@ async function streamCompletion(
     messageStarted = true;
   };
 
+  // Send the SSE headers once. Split out of ensureMessageStart so the
+  // #1642 keep-alive can commit the response with the protocol's own content-
+  // free `ping` event while the reasoning buffer is still filling, without
+  // sending message_start early.
+  let headersSentEarly = false;
+  const sendSseHeaders = () => {
+    if (headersSentEarly) return;
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Routed-Via', routedViaValue(route.platform, route.modelId));
+    setFallbackHeaders(res, ctx.attempt, ctx.attemptLog);
+    headersSentEarly = true;
+  };
+
+  // #1642: optional heartbeat for the silent reasoning window. The Anthropic
+  // streaming protocol carries a native ping event, so no fake frame is
+  // needed. Once it fires the attempt is committed to the wire and can no
+  // longer fail over invisibly — that is the trade STREAM_KEEPALIVE_MS opts
+  // into (off by default).
+  let streamSettled = false;
+  const keepaliveStop = startStreamKeepalive(streamKeepaliveMs(),
+    () => streamSettled,
+    () => {
+      sendSseHeaders();
+      // Bytes on the wire = the response can no longer fail over invisibly;
+      // stop the retry budget from cancelling it.
+      ctx.disarmHedge();
+      writeSse(res, 'ping', { type: 'ping' });
+    });
+
   // Reasoning output (delta.reasoning_content from providers / the <think>
   // extractor, delta.reasoning from Ollama-style upstreams) is buffered and
   // emitted as one complete thinking block right before the first text/tool
@@ -869,6 +1094,7 @@ async function streamCompletion(
   // point where it was: a stream that produces ONLY reasoning and dies still
   // fails over invisibly, exactly like the OpenAI surface's preamble hold.
   let reasoningBuf = '';
+  let quietSince = Date.now(); // last time the client heard from this attempt
   const flushThinking = () => {
     if (reasoningBuf.length === 0) return;
     const idx = nextIndex++;
@@ -892,12 +1118,35 @@ async function streamCompletion(
     outputChars += text.length;
   };
 
+  // Passthrough text on a tool request: stream it, but stop at a dialect
+  // marker and hold from there, so the rest can still become tool_use.
+  const emitPassthrough = (text: string) => {
+    if (!hasTools) { emitText(text); return; }
+    const buf = passthroughTail + text;
+    passthroughTail = '';
+    const at = indexOfDialectMarker(buf);
+    if (at !== -1) {
+      if (at > 0) emitText(buf.slice(0, at));
+      heldText = buf.slice(at);
+      dialectMode = 'dialect';
+      return;
+    }
+    const keep = partialDialectMarkerTail(buf);
+    if (buf.length > keep) emitText(buf.slice(0, buf.length - keep));
+    passthroughTail = buf.slice(buf.length - keep);
+  };
+
   try {
     const gen = route.provider.streamChatCompletion(route.apiKey, messages, route.modelId, options);
 
     for await (const chunk of gen) {
       if (ctx.clientGone()) break; // client hung up: stop pulling; reader.cancel() aborts upstream
       const anyChunk = chunk as Record<string, any>;
+      // #1589: a chunk may carry the upstream's classifier results top-level.
+      if (anyChunk.safeguard_results !== undefined) {
+        upstreamSafeguardResults = anyChunk.safeguard_results;
+        sawSafeguardResults = true;
+      }
 
       // In-band provider error frame (e.g. Groq emits {"error":…} inside a 200
       // stream). Before message_start: retryable → fail over invisibly. After:
@@ -907,20 +1156,38 @@ async function streamCompletion(
         if (!messageStarted) throw new Error(`in-band provider error from ${route.displayName}: ${msg}`);
         writeSse(res, 'error', { type: 'error', error: { type: 'api_error', message: `Provider error (${route.displayName}): ${sanitizeProviderErrorMessage(String(msg))}` } });
         res.end();
-        logRequest(route.platform, route.modelId, route.keyId, 'error', ctx.estimatedInputTokens, outputChars, Date.now() - ctx.start, `in-band error frame: ${sanitizeProviderErrorMessage(String(msg))}`, null, ctx.pinnedModelId, null, 'http');
+        logRequest(route.platform, route.modelId, route.keyId, 'error', ctx.estimatedInputTokens, outputChars, Date.now() - ctx.start, `in-band error frame: ${sanitizeProviderErrorMessage(String(msg))}`, null, ctx.pinnedModelId, null, 'http', failureAttributionFor({ message: String(msg) }));
         throw new StreamAlreadyStarted();
       }
+
+      // Usage comes on its own choice-less frame or on the last choice frame,
+      // as on /chat/completions: keep it for message_delta and the logs.
+      if (anyChunk.usage) upstreamUsage = anyChunk.usage;
 
       const choice = anyChunk.choices?.[0];
       if (!choice) continue;
       if (choice.finish_reason) upstreamFinish = choice.finish_reason;
 
       for (const tc of choice.delta?.tool_calls ?? []) {
-        const idx = (tc as any).index ?? 0;
+        let idx: number = (tc as any).index;
+        if (typeof idx !== 'number') {
+          // #2117: some relays omit `index`. A new id starts a new call; no id
+          // (or the same id) continues the latest one. Merging them all into
+          // slot 0 glued parallel calls' arguments into invalid JSON.
+          const known = tc.id ? [...toolAcc.entries()].find(([, a]) => a.id === tc.id) : undefined;
+          const last = toolAcc.size > 0 ? Math.max(...toolAcc.keys()) : 0;
+          const lastId = toolAcc.get(last)?.id;
+          idx = known ? known[0] : (tc.id && lastId && lastId !== tc.id ? last + 1 : last);
+        }
         if (!toolAcc.has(idx)) toolAcc.set(idx, { id: undefined, name: '', args: '' });
         const acc = toolAcc.get(idx)!;
         if (tc.id && !acc.id) acc.id = tc.id;
-        if (tc.function?.name) acc.name += tc.function.name;
+        if (tc.function?.name) {
+          // #2117: some relays repeat the full name on every delta; appending
+          // turned "Write" into "WriteWrite", a tool Claude Code does not have.
+          const joined = acc.name + tc.function.name;
+          acc.name = toolNames.has(acc.name) && !toolNames.has(joined) ? acc.name : joined;
+        }
         if (tc.function?.arguments) acc.args += tc.function.arguments;
         const thoughtSignature = (tc as any).thought_signature ?? (tc as any).thoughtSignature;
         if (typeof thoughtSignature === 'string' && thoughtSignature.length > 0 && !acc.thought_signature) {
@@ -932,22 +1199,29 @@ async function streamCompletion(
       // `reasoning`); the shared <think> extractor emits reasoning_content.
       const reasoningDelta = choice.delta?.reasoning_content ?? choice.delta?.reasoning;
       if (typeof reasoningDelta === 'string' && reasoningDelta.length > 0) reasoningBuf += reasoningDelta;
+      // #1642: long reasoning with nothing streamed yet: commit and ping.
+      if (reasoningBuf.length > 0 && !textBlockOpen && Date.now() - quietSince >= REASONING_HOLD_MAX_MS) {
+        ensureMessageStart();
+        writeSse(res, 'ping', { type: 'ping' });
+        quietSince = Date.now();
+      }
 
       const text = typeof choice.delta?.content === 'string' ? choice.delta.content : '';
       if (text.length === 0) continue;
 
       if (dialectMode === 'passthrough') {
-        emitText(text);
+        emitPassthrough(text);
       } else {
         heldText += text;
         if (dialectMode === 'undecided') {
           const probe = heldText.trimStart();
-          if (startsWithDialectMarker(probe)) {
+          if (startsWithDialectMarker(probe) || (hasTools && startsWithJsonToolCallShape(probe))) {
             dialectMode = 'dialect';
-          } else if (!couldBecomeDialectMarker(probe) || heldText.length > 256) {
+          } else if ((!couldBecomeDialectMarker(probe) && !(hasTools && couldBecomeJsonToolCallShape(probe))) || heldText.length > 256) {
             dialectMode = 'passthrough';
-            emitText(heldText);
+            const flush = heldText;
             heldText = '';
+            emitPassthrough(flush);
           }
         }
         // else: still a strict prefix of a marker — keep holding.
@@ -968,15 +1242,19 @@ async function streamCompletion(
       }))
       .filter(c => { try { JSON.parse(c.arguments); return c.name.length > 0; } catch { return false; } });
 
+    if (passthroughTail.length > 0) { emitText(passthroughTail); passthroughTail = ''; }
+
     // Resolve the dialect hold window now the full text is known. Held text was
-    // never emitted, so a dead dialect turn can still fail over (nothing has been
-    // committed). A rescued dialect becomes tool_use blocks; leftover clean text
-    // is emitted as a text block first.
+    // never emitted, so a dead dialect turn can still fail over when no prose
+    // went out before it. A rescued dialect becomes tool_use blocks; leftover
+    // clean text is emitted as a text block first.
     if (heldText.length > 0) {
-      const rescue = ((ctx.tools?.length ?? 0) > 0 && (dialectMode === 'dialect' || containsDialectMarker(heldText)))
-        ? rescueInlineToolCalls(heldText, new Set((ctx.tools ?? []).map(t => t.function.name)))
+      const rescue = (hasTools && (dialectMode === 'dialect' || containsDialectMarker(heldText)))
+        ? rescueInlineToolCalls(heldText, toolNames)
         : { detected: false as const, calls: null, cleanText: heldText };
-      if (rescue.detected && !rescue.calls) {
+      // After prose was streamed there is no failing over: an unparseable
+      // block is sent as the text it was, as before #2117.
+      if (rescue.detected && !rescue.calls && !textBlockOpen) {
         throw new Error(`unparseable inline tool-call dialect from ${route.displayName}: ${heldText.slice(0, 120)}`);
       }
       if (rescue.detected && rescue.calls) {
@@ -997,10 +1275,11 @@ async function streamCompletion(
     // Opt-in schema verdict, same rule as the non-streaming surface above and
     // as /chat/completions: this is the surface the silent failure hurt most,
     // and Claude Code streams. Placed after the dialect rescue so a rescued
-    // call is judged too, and gated on `!messageStarted` — once message_start
-    // has gone out there is no failing over, and tearing the SSE stream down
-    // would be worse for the client than a tool_use the schema dislikes.
-    if (isToolArgumentValidationEnabled() && !messageStarted && completedCalls.length > 0) {
+    // call is judged too, and gated on `!textBlockOpen`: once text has gone
+    // out there is no failing over, and tearing the SSE stream down would be
+    // worse for the client than a tool_use the schema dislikes. A #1642 early
+    // commit sent only pings, so a bad call there ends in the catch's error event.
+    if (isToolArgumentValidationEnabled() && !textBlockOpen && completedCalls.length > 0) {
       const invalid = invalidToolCallReasons(
         completedCalls.map(c => ({ function: { name: c.name, arguments: c.arguments } })),
         schemas,
@@ -1008,9 +1287,10 @@ async function streamCompletion(
       if (invalid.length > 0) throw invalidToolArgumentsError(route.displayName, invalid);
     }
 
-    // Nothing usable came out — fail over (message_start was never sent, so the
-    // client never saw this attempt).
-    if (!messageStarted && completedCalls.length === 0) {
+    // Nothing usable came out — fail over (normally message_start was never sent,
+    // so the client never saw this attempt; after a #1642 early commit the
+    // catch below turns this into the mid-stream error event).
+    if (!textBlockOpen && completedCalls.length === 0) {
       // Disconnect before the commit point: the pump loop broke with nothing
       // accumulated because the CLIENT left, not because the provider failed —
       // benching a healthy model+key for it was wrong. StreamAlreadyStarted
@@ -1054,14 +1334,35 @@ async function streamCompletion(
     }
 
     const stopReason = mapStopReason(upstreamFinish, completedCalls.length > 0);
-    const outputTokens = Math.ceil(outputChars / 4);
-    writeSse(res, 'message_delta', { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: outputTokens } });
+    // message_start went out with the estimate; message_delta's usage is
+    // cumulative, so the provider's real input count can still replace it.
+    const inputTokens = upstreamUsage?.prompt_tokens ?? ctx.estimatedInputTokens;
+    const outputTokens = upstreamUsage?.completion_tokens ?? Math.ceil(outputChars / 4);
+    const deltaUsage = upstreamUsage?.prompt_tokens != null
+      ? { input_tokens: inputTokens, output_tokens: outputTokens }
+      : { output_tokens: outputTokens };
+    writeSse(res, 'message_delta', {
+      type: 'message_delta',
+      // #1589/#2011: classifier results go INSIDE `delta`, where the
+      // Anthropic stream puts them and where Claude Code reads them
+      // (`message_delta.delta.safeguard_results`). Upstream results are
+      // unchanged; else the "unsupported" status when the client asked.
+      delta: {
+        stop_reason: stopReason,
+        stop_sequence: null,
+        ...withSafeguardResults(safeguardResultsFor(
+          options?.anthropicCompat as AnthropicCompatMetadata | undefined,
+          sawSafeguardResults ? upstreamSafeguardResults : undefined,
+        )),
+      },
+      usage: deltaUsage,
+    });
     writeSse(res, 'message_stop', { type: 'message_stop' });
     res.end();
 
-    recordUpstreamSuccess(route, ctx.estimatedInputTokens + outputTokens, ctx.state);
-    if (!ctx.pinned || ctx.stickyScope) setStickyModel(messages, route.modelDbId, ctx.sessionId, ctx.stickyScope ?? ctx.strategyKey);
-    logRequest(route.platform, route.modelId, route.keyId, 'success', ctx.estimatedInputTokens, outputTokens, Date.now() - ctx.start, null, null, ctx.pinnedModelId, null, 'http');
+    recordUpstreamSuccess(route, upstreamUsage?.total_tokens ?? inputTokens + outputTokens, ctx.state);
+    if (!ctx.pinned || ctx.stickyScope) setStickyModel(ctx.sessionMessages, route.modelDbId, ctx.sessionId, ctx.stickyScope ?? ctx.strategyKey);
+    logRequest(route.platform, route.modelId, route.keyId, 'success', inputTokens, outputTokens, Date.now() - ctx.start, null, null, ctx.pinnedModelId, null, 'http');
   } catch (err: any) {
     if (err instanceof StreamAlreadyStarted) throw err;
     // Client abort mid-stream: the pump's own `if (ctx.clientGone()) break`
@@ -1070,16 +1371,24 @@ async function streamCompletion(
     // stops the ladder without benching or an error log row (the socket is
     // gone; nothing to render).
     if (isClientAbortError(err)) throw err;
-    if (messageStarted) {
+    // messageStarted = real content went out. headersSentEarly also counts: a
+    // #1642 keep-alive ping flushed the SSE headers, so this attempt is on the
+    // wire and can no longer fail over invisibly.
+    if (messageStarted || headersSentEarly) {
       // Real payload already reached the client — finish the SSE response
       // honestly instead of leaving Claude Code hanging, and stop the retry loop.
       writeSse(res, 'error', { type: 'error', error: { type: 'api_error', message: `Provider error (${route.displayName}): stream interrupted` } });
       try { res.end(); } catch { /* socket gone */ }
-      logRequest(route.platform, route.modelId, route.keyId, 'error', ctx.estimatedInputTokens, outputChars, Date.now() - ctx.start, sanitizeProviderErrorMessage(err.message), null, ctx.pinnedModelId, null, 'http');
+      logRequest(route.platform, route.modelId, route.keyId, 'error', ctx.estimatedInputTokens, outputChars, Date.now() - ctx.start, sanitizeProviderErrorMessage(err.message), null, ctx.pinnedModelId, null, 'http', failureAttributionFor(err));
       throw new StreamAlreadyStarted();
     }
     // Headers never sent — bubble to the outer loop for failover.
     throw err;
+  } finally {
+    // #1642: this attempt is over whichever path it left by — the keep-alive
+    // interval must not outlive it.
+    streamSettled = true;
+    keepaliveStop();
   }
 }
 
@@ -1107,7 +1416,7 @@ anthropicRouter.post('/messages/count_tokens', (req: Request, res: Response) => 
     recordStats: false,
   });
   res.setHeader('X-FreeLLM-Compress', formatCompressionHeader(compressionResult));
-  res.json({ input_tokens: estimateTokens(compressionResult.messages) });
+  res.json({ input_tokens: estimateInputTokens(compressionResult.messages, tools) });
 });
 
 // Anthropic-compatible GET /v1/models. Content-negotiated: only answers when

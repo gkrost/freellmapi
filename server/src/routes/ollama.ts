@@ -5,12 +5,13 @@ import type {
   ChatMessage,
   ChatToolDefinition,
 } from '@freellmapi/shared/types.js';
+import { isLoopbackRequest } from '../lib/loopback.js';
 import { getSetting, getUnifiedApiKey } from '../db/index.js';
 import { buildModelListing } from '../services/model-listing.js';
 import { extractApiToken, timingSafeStringEqual } from './proxy.js';
+import { maybeInjectSystemDate } from '../lib/system-date.js';
 import { runInboundChat, type InboundChatResult, type InboundChatWire } from '../lib/inbound-chat.js';
-import { secondsUntilNextMonth } from '../services/key-budget.js';
-import { runEmbeddings, EmbeddingsError } from '../services/embeddings.js';
+import { runEmbeddings, embeddingsRetryAfterSec, EmbeddingsError } from '../services/embeddings.js';
 import { validateSession } from '../services/auth.js';
 
 export const ollamaRouter = Router();
@@ -22,19 +23,17 @@ export function getOllamaEmulationMode(): OllamaEmulationMode {
   return stored === 'open-loopback' || stored === 'key-required' ? stored : 'off';
 }
 
-export function isLoopback(req: Request): boolean {
-  const isLoopbackAddress = (value: string | undefined) => {
-    const address = value?.trim().replace(/^::ffff:/i, '');
-    return address === '127.0.0.1' || address === '::1';
-  };
-  if (!isLoopbackAddress(req.socket.remoteAddress)) return false;
-  const forwarded = req.headers['x-forwarded-for'];
-  const firstForwarded = (Array.isArray(forwarded) ? forwarded[0] : forwarded)
-    ?.split(',')[0];
-  // A local reverse proxy is itself a loopback socket, but its first forwarded
-  // hop may be remote. Refuse that request instead of silently widening
-  // open-loopback mode through the proxy.
-  return !firstForwarded || isLoopbackAddress(firstForwarded);
+// The nearest proxy's hop decides, not the caller's: see lib/loopback.ts.
+export const isLoopback = (req: Request): boolean => isLoopbackRequest(req);
+
+// Ollama's num_predict defaults to -1 (no limit) and -2 means "fill the context", so
+// only a positive value is a cap. Without one, OLLAMA_DEFAULT_MAX_TOKENS applies
+// (the same default as the Gemini surface) instead of the shared 1024-token one,
+// which would cut long answers.
+const OLLAMA_DEFAULT_MAX_TOKENS = 8192;
+
+function ollamaMaxTokens(numPredict: unknown): number | undefined {
+  return typeof numPredict === 'number' && numPredict > 0 ? numPredict : undefined;
 }
 
 function authorize(req: Request, res: Response): boolean {
@@ -378,6 +377,12 @@ function ollamaWire(model: string): InboundChatWire {
   };
 }
 
+// Every handler below RETURNS its promise rather than voiding it, so Express
+// 5 forwards a rejection to errorHandler — the same treatment the OpenAI and
+// Anthropic surfaces get from their `async` handlers. A voided promise leaves
+// the router and resurfaces as an `unhandledRejection`, which the process
+// safety net classifies as fatal for anything that is not a transport error,
+// so one failing request exited the whole gateway instead of answering 500.
 ollamaRouter.post('/api/chat', (req, res) => {
   if (!authorize(req, res)) return;
   const parsed = chatSchema.safeParse(req.body);
@@ -403,18 +408,20 @@ ollamaRouter.post('/api/chat', (req, res) => {
   const options = body.options as Record<string, unknown> | undefined;
   const rawSession = req.headers['x-ollama-session-id'] ?? req.headers['x-session-id'];
   const sessionId = Array.isArray(rawSession) ? rawSession[0] : rawSession;
-  void runInboundChat(req, res, {
+  const tools = ollamaTools(body.tools);
+  return runInboundChat(req, res, {
     model,
-    messages: ollamaMessages(body.messages),
+    messages: maybeInjectSystemDate(ollamaMessages(body.messages), { tools }),
     stream: body.stream !== false,
-    maxTokens: typeof options?.num_predict === 'number' ? options.num_predict : undefined,
+    maxTokens: ollamaMaxTokens(options?.num_predict),
+    defaultMaxTokens: OLLAMA_DEFAULT_MAX_TOKENS,
     temperature: typeof options?.temperature === 'number' ? options.temperature : undefined,
     topP: typeof options?.top_p === 'number' ? options.top_p : undefined,
     topK: typeof options?.top_k === 'number' ? options.top_k : undefined,
     stop: Array.isArray(options?.stop)
       ? options.stop.filter((value): value is string => typeof value === 'string')
       : undefined,
-    tools: ollamaTools(body.tools),
+    tools,
     responseFormat: body.format
       ? (body.format === 'json'
         ? { type: 'json_object' }
@@ -523,11 +530,12 @@ ollamaRouter.post('/api/generate', (req, res) => {
       ? `${body.prompt}\n\nComplete the text before this suffix:\n${body.suffix}`
       : body.prompt,
   });
-  void runInboundChat(req, res, {
+  return runInboundChat(req, res, {
     model,
-    messages,
+    messages: maybeInjectSystemDate(messages),
     stream: body.stream !== false,
-    maxTokens: typeof options?.num_predict === 'number' ? options.num_predict : undefined,
+    maxTokens: ollamaMaxTokens(options?.num_predict),
+    defaultMaxTokens: OLLAMA_DEFAULT_MAX_TOKENS,
     temperature: typeof options?.temperature === 'number' ? options.temperature : undefined,
     topP: typeof options?.top_p === 'number' ? options.top_p : undefined,
     topK: typeof options?.top_k === 'number' ? options.top_k : undefined,
@@ -579,15 +587,16 @@ async function handleEmbed(req: Request, res: Response, legacy: boolean): Promis
     }
   } catch (error: any) {
     const status = error instanceof EmbeddingsError ? error.status : 502;
-    if (error instanceof EmbeddingsError && error.code === 'quota_exceeded') {
-      res.setHeader('Retry-After', secondsUntilNextMonth());
+    if (error instanceof EmbeddingsError) {
+      const retrySec = embeddingsRetryAfterSec(error);
+      if (retrySec !== undefined) res.setHeader('Retry-After', retrySec);
     }
     res.status(status).json({ error: error.message ?? 'embedding request failed' });
   }
 }
 
 ollamaRouter.post('/api/embed', (req, res) => {
-  void handleEmbed(req, res, false);
+  return handleEmbed(req, res, false);
 });
 
 // The dashboard already owns POST /api/embeddings. A valid dashboard session
@@ -607,5 +616,5 @@ ollamaRouter.post('/api/embeddings', (req: Request, res: Response, next: NextFun
     res.status(401).json({ error: { message: 'Authentication required', type: 'authentication_error' } });
     return;
   }
-  void handleEmbed(req, res, true);
+  return handleEmbed(req, res, true);
 });

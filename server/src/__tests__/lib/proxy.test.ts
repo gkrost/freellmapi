@@ -24,6 +24,7 @@ import {
   DEFAULT_PROXY_PROBE_TARGET,
   parseScutilProxy,
   parseRegProxy,
+  normalizeProxyUrl,
 } from '../../lib/proxy.js';
 
 // #838 reads the OS-wide proxy (scutil/reg/gsettings) as a last-resort
@@ -52,6 +53,7 @@ const PROXY_ENV_VARS = [
   'HTTPS_PROXY',
   'HTTP_PROXY',
   'NO_PROXY',
+  'PROXY_REQUIRED_PLATFORMS',
   'FREEAPI_PROXY_LOCAL_DESTINATIONS',
   'FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS',
 ];
@@ -536,6 +538,99 @@ describe('proxyFetch routing', () => {
   });
 });
 
+
+describe('opt-in required proxy transport (fail closed)', () => {
+  const googleUrl = 'https://generativelanguage.googleapis.com/v1beta/models';
+
+  it('rejects Google without any proxy instead of fetching directly', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toMatchObject({ code: 'PROXY_REQUIRED_UNAVAILABLE' });
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('rejects a globally disabled proxy without direct Google egress', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    applyProxyEnabled(false);
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toThrow('proxy routing disabled or bypassed');
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('rejects a Google platform bypass and NO_PROXY without direct egress', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'GOOGLE';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    applyProxyBypass('google');
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toMatchObject({ code: 'PROXY_REQUIRED_UNAVAILABLE' });
+    expect(direct).not.toHaveBeenCalled();
+
+    applyProxyBypass('');
+    process.env.NO_PROXY = 'generativelanguage.googleapis.com';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toMatchObject({ code: 'PROXY_REQUIRED_UNAVAILABLE' });
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('does not silently use direct fetch when the global SOCKS agent fails to construct', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('socks5h://127.0.0.1:not-a-port');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toThrow('proxy not configured or proxy agent unavailable');
+    // The negative agent cache must also be fail-closed on the next request.
+    await expect(proxyFetch(googleUrl, undefined, 'google'))
+      .rejects.toMatchObject({ code: 'PROXY_REQUIRED_UNAVAILABLE' });
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('does not switch from a broken per-key proxy to a working global proxy', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('http://127.0.0.1:8080');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await expect(withKeyProxy('socks5h://127.0.0.1:not-a-port', () =>
+      proxyFetch(googleUrl, undefined, 'google'),
+    )).rejects.toThrow('per-key proxy agent unavailable');
+    // No proxy dispatcher may be supplied to global fetch in this case either.
+    expect(direct).not.toHaveBeenCalled();
+  });
+
+  it('still permits explicitly direct non-Google platforms', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    applyProxyBypass('mistral');
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+
+    await proxyFetch('https://api.mistral.ai/v1/chat/completions', undefined, 'mistral');
+    expect(direct).toHaveBeenCalledTimes(1);
+    expect((direct.mock.calls[0][1] as any)?.dispatcher).toBeUndefined();
+  });
+
+  it('uses the SOCKS agent for Google when available, without direct fetch', async () => {
+    process.env.PROXY_REQUIRED_PLATFORMS = 'google';
+    applyProxyUrl('socks5h://127.0.0.1:1080');
+    const direct = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    const proxied = stubHttpsRequest();
+
+    const response = await proxyFetch(googleUrl, { method: 'GET' }, 'google');
+    expect(response.status).toBe(200);
+    expect(proxied).toHaveBeenCalledTimes(1);
+    expect(direct).not.toHaveBeenCalled();
+  });
+});
+
 // #951: a local destination — Ollama/llama.cpp/LM Studio on 127.0.0.1, or on
 // the LAN at 192.168.1.20 — is unreachable through a remote proxy, and because
 // an IP literal must go on the wire as ATYP 0x01 (an IP) regardless of the
@@ -557,8 +652,14 @@ describe('local and LAN destinations bypass the proxy (#951)', () => {
       return 'proxied';
     }
     expect(fetchSpy).toHaveBeenCalledTimes(1);
-    // Direct means no dispatcher was injected either.
-    expect((fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher).toBeUndefined();
+    // Direct means no proxy dispatcher was injected. *.localhost names get a
+    // plain undici Agent that only pins DNS to loopback (RFC 6761).
+    const dispatcher = (fetchSpy.mock.calls[0]?.[1] as any)?.dispatcher;
+    if (new URL(url).hostname.replace(/\.$/, '').endsWith('.localhost')) {
+      expect(dispatcher?.constructor?.name).toBe('Agent');
+    } else {
+      expect(dispatcher).toBeUndefined();
+    }
     return 'direct';
   };
 
@@ -1097,5 +1198,220 @@ describe('system proxy detection parsers (#353)', () => {
     const enable = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x0\n';
     const server = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyServer    REG_SZ    127.0.0.1:7890\n';
     expect(parseRegProxy(enable, server)).toEqual({ url: '', source: 'none' });
+  });
+});
+
+describe('scheme-less proxy values (#1373)', () => {
+  const REG_ENABLED = 'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyEnable    REG_DWORD    0x1\n';
+  const regServer = (value: string) =>
+    `HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\n    ProxyServer    REG_SZ    ${value}\n`;
+
+  it('gives a bare host:port an http:// scheme', () => {
+    expect(normalizeProxyUrl('127.0.0.1:7890')).toBe('http://127.0.0.1:7890');
+    expect(normalizeProxyUrl(' proxy.corp:8080 ')).toBe('http://proxy.corp:8080');
+  });
+
+  it('leaves a value that already has a scheme alone', () => {
+    expect(normalizeProxyUrl('http://proxy:8080')).toBe('http://proxy:8080');
+    expect(normalizeProxyUrl('socks5h://127.0.0.1:1080')).toBe('socks5h://127.0.0.1:1080');
+    expect(normalizeProxyUrl('')).toBe('');
+  });
+
+  it('uses a scheme-less HTTPS_PROXY instead of dropping it as invalid', () => {
+    process.env.HTTPS_PROXY = '127.0.0.1:7890';
+    applyProxyUrl('');
+    expect(getProxyUrl()).toBe('http://127.0.0.1:7890');
+    expect(isProxyActive()).toBe(true);
+  });
+
+  it('routes through the dispatcher for a scheme-less dashboard value', async () => {
+    applyProxyUrl('proxy:8080');
+    const spy = vi.spyOn(global, 'fetch').mockResolvedValue(okResponse());
+    await proxyFetch('https://api.example.com/v1', { method: 'POST' }, 'groq');
+    const [, init] = spy.mock.calls[0];
+    expect((init as any)?.dispatcher).toBeDefined();
+  });
+
+  it('falls back to the https= entry of a per-scheme Windows ProxyServer', () => {
+    expect(parseRegProxy(REG_ENABLED, regServer('https=proxy.corp:8443;ftp=proxy.corp:21')))
+      .toEqual({ url: 'proxy.corp:8443', source: 'system(Windows)' });
+  });
+
+  it('reads a socks-only Windows ProxyServer as SOCKS, not HTTP', () => {
+    expect(parseRegProxy(REG_ENABLED, regServer('socks=127.0.0.1:1080')))
+      .toEqual({ url: 'socks5://127.0.0.1:1080', source: 'system(Windows)' });
+  });
+});
+
+describe('fetch failed carries its cause (#1373)', () => {
+  const fetchFailed = (cause: unknown) => Object.assign(new TypeError('fetch failed'), { cause });
+
+  it('names a DNS failure and the host', async () => {
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(Object.assign(new Error('getaddrinfo ENOTFOUND router.huggingface.co'), { code: 'ENOTFOUND' })));
+    await expect(proxyFetch('https://router.huggingface.co/v1/chat/completions', undefined, 'huggingface'))
+      .rejects.toThrow('fetch failed (ENOTFOUND router.huggingface.co)');
+  });
+
+  it('names a certificate error', async () => {
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(Object.assign(new Error('self signed certificate in certificate chain'), { code: 'SELF_SIGNED_CERT_IN_CHAIN' })));
+    await expect(proxyFetch('https://api.groq.com/openai/v1/chat/completions', undefined, 'groq'))
+      .rejects.toThrow('fetch failed (SELF_SIGNED_CERT_IN_CHAIN api.groq.com)');
+  });
+
+  it('says when the request went through the proxy', async () => {
+    applyProxyUrl('http://127.0.0.1:7890');
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:7890'), { code: 'ECONNREFUSED' })));
+    await expect(proxyFetch('https://api.groq.com/v1', undefined, 'groq'))
+      .rejects.toThrow('fetch failed (ECONNREFUSED api.groq.com via proxy)');
+  });
+
+  it('finds a code nested deeper in the cause chain', async () => {
+    const inner = Object.assign(new Error('connect ETIMEDOUT'), { code: 'ETIMEDOUT' });
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(new Error('wrapper', { cause: inner })));
+    await expect(proxyFetch('https://api.example.com/v1')).rejects.toThrow('fetch failed (ETIMEDOUT api.example.com)');
+  });
+
+  it('keeps a bare fetch failed when there is no cause code', async () => {
+    vi.spyOn(global, 'fetch').mockRejectedValue(fetchFailed(new Error('something odd')));
+    await expect(proxyFetch('https://api.example.com/v1')).rejects.toThrow(/^fetch failed$/);
+  });
+});
+
+describe('*.localhost connects over loopback without system DNS (RFC 6761)', () => {
+  it('recognises only *.localhost subdomains', async () => {
+    const { isLocalhostSubdomainUrl } = await import('../../lib/proxy.js');
+    expect(isLocalhostSubdomainUrl('http://ollama.localhost:11434/v1')).toBe(true);
+    expect(isLocalhostSubdomainUrl('http://Ollama.LocalHost.:11434/v1')).toBe(true);
+    expect(isLocalhostSubdomainUrl('http://localhost:11434/v1')).toBe(false);
+    expect(isLocalhostSubdomainUrl('http://localhost.evil.com/v1')).toBe(false);
+    expect(isLocalhostSubdomainUrl('not a url')).toBe(false);
+  });
+
+  it('loopbackLookup answers with loopback for single, all and family-pinned lookups', async () => {
+    const { loopbackLookup } = await import('../../lib/proxy.js');
+    const single = await new Promise(r => loopbackLookup('x.localhost', {}, (_e, a, f) => r([a, f])));
+    expect(single).toEqual(['127.0.0.1', 4]);
+    const all = await new Promise(r => loopbackLookup('x.localhost', { all: true }, (_e, a) => r(a)));
+    expect(all).toEqual([{ address: '127.0.0.1', family: 4 }, { address: '::1', family: 6 }]);
+    const v6 = await new Promise(r => loopbackLookup('x.localhost', { family: 6 }, (_e, a) => r(a)));
+    expect(v6).toBe('::1');
+  });
+
+  it('reaches a real server on 127.0.0.1 via a *.localhost name', async () => {
+    const { proxyFetch } = await import('../../lib/proxy.js');
+    const server = http.createServer((_req, res) => res.end('ok'));
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+    const { port } = server.address() as { port: number };
+    try {
+      const res = await proxyFetch(`http://probe.localhost:${port}/v1`, undefined, 'custom');
+      expect(await res.text()).toBe('ok');
+    } finally {
+      server.close();
+    }
+  });
+});
+
+describe('*.localhost pinning cannot be turned on another host', () => {
+  it('loopbackLookup refuses any name that is not *.localhost', async () => {
+    const { loopbackLookup } = await import('../../lib/proxy.js');
+    for (const name of ['evil.com', 'localhost.evil.com', 'xlocalhost', 'localhost', '127.0.0.1.nip.io']) {
+      const [err, addr] = await new Promise<[NodeJS.ErrnoException | null, unknown]>(r =>
+        loopbackLookup(name, { all: true }, (e, a) => r([e, a])));
+      expect(err?.code, name).toBe('ENOTFOUND');
+      expect(addr).toEqual([]);
+    }
+    const [err] = await new Promise<[NodeJS.ErrnoException | null]>(r => loopbackLookup('X.LocalHost.', {}, e => r([e])));
+    expect(err).toBeNull();
+  });
+
+  it('a redirect from a *.localhost upstream to another name is not pinned to loopback', async () => {
+    // A built-in platform follows redirects. Through the pinned dispatcher, a
+    // Location pointing at any other name must not be answered with 127.0.0.1.
+    const { proxyFetch } = await import('../../lib/proxy.js');
+    const server = http.createServer((req, res) => {
+      if (req.url === '/start') {
+        res.writeHead(302, { location: `http://not-local.invalid:${(server.address() as { port: number }).port}/secret` });
+        res.end();
+      } else {
+        res.end(`LEAK host=${req.headers.host}`);
+      }
+    });
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+    const { port } = server.address() as { port: number };
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await expect(proxyFetch(`http://probe.localhost:${port}/start`, undefined, 'openai')).rejects.toThrow();
+    } finally {
+      server.close();
+    }
+  });
+
+  it('a custom provider on *.localhost answering a redirect is refused', async () => {
+    const { proxyFetch } = await import('../../lib/proxy.js');
+    const server = http.createServer((_req, res) => {
+      res.writeHead(302, { location: 'http://169.254.169.254/latest/meta-data/' });
+      res.end();
+    });
+    await new Promise<void>(r => server.listen(0, '127.0.0.1', () => r()));
+    const { port } = server.address() as { port: number };
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      await expect(proxyFetch(`http://probe.localhost:${port}/v1`, undefined, 'custom')).rejects.toThrow(/redirected \(302\)/);
+    } finally {
+      server.close();
+    }
+  });
+
+  it('reaches an IPv6-only loopback server via a *.localhost name', async () => {
+    const { proxyFetch } = await import('../../lib/proxy.js');
+    const server = http.createServer((_req, res) => res.end('v6'));
+    const listening = await new Promise<boolean>(r => {
+      server.once('error', () => r(false));
+      server.listen(0, '::1', () => r(true));
+    });
+    if (!listening) return; // host without IPv6 loopback
+    const { port } = server.address() as { port: number };
+    try {
+      const res = await proxyFetch(`http://v6.localhost:${port}/v1`, undefined, 'custom');
+      expect(await res.text()).toBe('v6');
+    } finally {
+      server.close();
+    }
+  });
+
+  it('FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS blocks *.localhost before any connection', async () => {
+    const { proxyFetch } = await import('../../lib/proxy.js');
+    process.env.FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS = 'true';
+    const fetchSpy = vi.spyOn(global, 'fetch');
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      for (const url of ['http://probe.localhost:1/v1', 'http://Probe.LocalHost.:1/v1', 'http://a:b@x.localhost/v1']) {
+        await expect(proxyFetch(url, undefined, 'custom'), url).rejects.toThrow(/FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS/);
+      }
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      delete process.env.FREEAPI_BLOCK_PRIVATE_PROVIDER_URLS;
+    }
+  });
+
+  it('a *.localhost target with a global HTTP proxy configured goes direct, not to the proxy', async () => {
+    const { proxyFetch } = await import('../../lib/proxy.js');
+    const seen: string[] = [];
+    const proxy = http.createServer((req, res) => { seen.push(req.url ?? ''); res.end('via-proxy'); });
+    proxy.on('connect', (req, sock) => { seen.push(`CONNECT ${req.url}`); sock.destroy(); });
+    const upstream = http.createServer((_req, res) => res.end('direct'));
+    await new Promise<void>(r => proxy.listen(0, '127.0.0.1', () => r()));
+    await new Promise<void>(r => upstream.listen(0, '127.0.0.1', () => r()));
+    applyProxyUrl(`http://127.0.0.1:${(proxy.address() as { port: number }).port}`);
+    try {
+      const res = await proxyFetch(`http://probe.localhost:${(upstream.address() as { port: number }).port}/v1`, undefined, 'custom');
+      expect(await res.text()).toBe('direct');
+      expect(seen).toEqual([]);
+    } finally {
+      applyProxyUrl('');
+      proxy.close();
+      upstream.close();
+    }
   });
 });

@@ -23,12 +23,15 @@ export interface FallbackEntry {
   // Parsed token count from the server (single source of truth — see
   // server/src/lib/budget.ts). Optional only because the dev mock omits it.
   monthlyTokenBudgetTokens?: number
+  // True when the server derived the budget from tpdLimit × 30 because the
+  // label carries no token figure (#2030); show the number, not the label.
+  monthlyTokenBudgetDerived?: boolean
   // Max context length in tokens (catalog value), or null when unrecorded.
   // Drives the catalog context-window filter on the Models page.
   contextWindow?: number | null
   supportsVision: boolean
   supportsTools: boolean
-  source?: 'catalog' | 'custom'
+  source?: 'catalog' | 'custom' | 'discovered'
   keyId?: number | null
   keyLabel?: string | null
   // Which custom endpoint this row belongs to (its base URL), and the model id
@@ -56,12 +59,27 @@ export interface FallbackEntry {
   groupLabel?: string
 }
 
-export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'fastest' | 'reliable' | 'custom'
+export type RoutingStrategy = 'priority' | 'balanced' | 'smartest' | 'fastest' | 'reliable' | 'custom' | 'decision'
+
+/** The 'decision' strategy's settings and since-restart picks (#1354): a
+ *  decision model picks one of four presets per request, Balanced when unsure. */
+export interface DecisionRoutingStatus {
+  model: string
+  minProbability: number
+  /** False when no decision model has a usable key: every request routes as Balanced. */
+  ready: boolean
+  /** Whether any decision model is turned on for the setup guide to point at. */
+  hasModels: boolean
+  /** Providers whose key would make Decision routing ready, in priority order. */
+  keyPlatforms: string[]
+  counts: { smartest: number; fastest: number; balanced: number; reliable: number }
+  fallbacks: Partial<Record<'low_confidence' | 'timeout' | 'unavailable' | 'error', number>>
+}
 
 // How the gateway picks between several keys of ONE platform, once a model has
 // been chosen (#919). Separate from RoutingStrategy, which ranks models: the
 // two are independent knobs and the Fallback page sets them side by side.
-export type KeySelectionStrategy = 'auto' | 'least-remaining'
+export type KeySelectionStrategy = 'auto' | 'least-remaining' | 'round-robin'
 
 export type RoutingWeights = { reliability: number; speed: number; intelligence: number }
 
@@ -84,6 +102,8 @@ export interface RoutingScore {
 
 export interface RoutingData {
   strategy: RoutingStrategy
+  /** Optional so an older server (no decision routing) still renders. */
+  decision?: DecisionRoutingStatus
   weights: RoutingWeights | null
   customWeights: RoutingWeights
   /** Exploration toggle: when on, unmeasured models get a guaranteed chance to
@@ -117,14 +137,14 @@ export interface TokenUsageData {
   totalUsed: number
   /** Served smartest-first (intelligenceRank 1 = smartest); the bar and its
    *  legend keep that order. */
-  models: { displayName: string; platform: string; modelId?: string; intelligenceRank?: number; budget: number; used?: number }[]
+  models: { modelDbId?: number; displayName: string; platform: string; modelId?: string; intelligenceRank?: number; budget: number; used?: number }[]
 }
 
 // Custom endpoints all share the generic 'custom' platform id, so show the
 // user's key label ("Ollama box") instead so the models list names the actual
 // provider. Falls back to the platform for catalog models (and unlabeled custom
 // keys, whose label defaults to "Custom"). (#469)
-export function providerLabel(row: { platform: string; source?: 'catalog' | 'custom'; keyLabel?: string | null }): string {
+export function providerLabel(row: { platform: string; source?: 'catalog' | 'custom' | 'discovered'; keyLabel?: string | null }): string {
   if (row.source === 'custom' && row.keyLabel && row.keyLabel.trim()) return row.keyLabel
   return row.platform
 }
@@ -145,7 +165,7 @@ export function endpointShortLabel(scope: string): string {
  * so there is nothing new to notice until a real collision exists.
  */
 export function memberProviderLabel<T extends {
-  platform: string; modelId: string; source?: 'catalog' | 'custom'
+  platform: string; modelId: string; source?: 'catalog' | 'custom' | 'discovered'
   keyLabel?: string | null; endpointScope?: string | null
 }>(row: T, siblings: readonly T[]): string {
   const base = providerLabel(row)
@@ -164,7 +184,7 @@ export function memberProviderLabel<T extends {
  * when it is needed (#651).
  */
 function hasEndpointCollision<T extends {
-  platform: string; modelId: string; source?: 'catalog' | 'custom'; endpointScope?: string | null
+  platform: string; modelId: string; source?: 'catalog' | 'custom' | 'discovered'; endpointScope?: string | null
 }>(row: T, siblings: readonly T[]): boolean {
   if (row.source !== 'custom' || !row.endpointScope) return false
   const endpoints = new Set(siblings
@@ -182,7 +202,7 @@ function hasEndpointCollision<T extends {
  * single-endpoint install, which is exactly what #651 must not do.
  */
 export function memberEndpointTitle<T extends {
-  platform: string; modelId: string; source?: 'catalog' | 'custom'
+  platform: string; modelId: string; source?: 'catalog' | 'custom' | 'discovered'
   keyLabel?: string | null; endpointScope?: string | null
 }>(row: T, siblings: readonly T[]): string | undefined {
   if (memberProviderLabel(row, siblings) === providerLabel(row)) return undefined
@@ -195,7 +215,7 @@ export function memberEndpointTitle<T extends {
  * the endpoint-qualified id the server computed names one of them.
  */
 export function providerPinId<T extends {
-  platform: string; modelId: string; source?: 'catalog' | 'custom'
+  platform: string; modelId: string; source?: 'catalog' | 'custom' | 'discovered'
   endpointScope?: string | null; qualifiedModelId?: string | null
 }>(row: T, siblings: readonly T[]): string {
   if (!row.qualifiedModelId) return row.modelId
@@ -404,12 +424,39 @@ export const platformColors: Record<string, string> = {
   cerebras:    '#8b5cf6',
   sail:        '#0ea5e9',
   aclide:      '#6366f1',
+  speka:       '#0d9488',
+  kenari:      '#d97706',
+  kiosapi:     '#15803d',
+  typhoon:     '#e11d48',
+  plugsky:     '#0284c7',
+  inferbase:   '#2563eb',
+  simplellm:   '#0d9488',
+  llmtr:       '#0f766e',
+  gizmo:       '#7c3aed',
+  blockrun:    '#2563eb',
+  moondream:   '#6d5dfc',
+  jamai:       '#24a19c',
+  nabh:        '#0ea5e9',
+  zro:         '#4f46e5',
+  novai:       '#8b5cf6',
+  varosity:    '#a855f7',
+  speechflow:  '#2563eb',
+  meldport:    '#256381',
+  rime:        '#e96847',
+  typecast:    '#6b46c1',
+  cartesia:    '#1c6b4a',
+  silvr:       '#64748b',
+  freetts:     '#6366f1',
+  freeinference: '#a51c30',
+  freemodel:   '#16a34a',
   electronhub: '#6366f1',
   experiential: '#14b8a6',
   router9:      '#8b5cf6',
   septor:       '#0891b2',
   clod:         '#16a34a',
   speechify:    '#7c3aed',
+  freeai:       '#16a34a',
+  roboflow:    '#6d28d9',
   blaze:        '#f97316',
   lucidity:     '#6366f1',
   airforce:     '#0ea5e9',
@@ -442,12 +489,32 @@ export const platformColors: Record<string, string> = {
   unorouter:   '#ec4899',
   xkiro:       '#a855f7',
   anyapi:      '#0891b2',
+  powertokens: '#7c3aed',
+  puter:       '#496bcb',
+  cheapllm:    '#c8102e',
+  llmkiwi:     '#7cb518',
+  tokenreply:  '#5b5bd6',
   modelscope:  '#624aff',
   aihorde:     '#dc2626',
   qianfan:     '#2932e1',
   volcengine:  '#00b8d9',
   longcat:     '#ffd100',
   xfyun:       '#1f6fd0',
+  // Web search providers (#1174).
+  tavily:      '#f97316',
+  exa:         '#2563eb',
+  firecrawl:   '#ef4444',
+  linkup:      '#10b981',
+  parallel:    '#0ea5e9',
+  serpsearch:  '#2563eb',
+  keenable:    '#7c3aed',
+  brave:       '#fb542b',
+  outcrawl:    '#0d9488',
+  tinyfish:    '#f97316',
+  beatapi:     '#8b5cf6',
+  apinex:      '#06b6d4',
+  onomeo:      '#f97316',
+  iteracompute:'#f59e0b',
 }
 
 // ── Grouped (unified) rendering ──────────────────────────────────────────────
@@ -499,6 +566,16 @@ export function buildGroups(
   return groups
 }
 
+// Clamp a typed 1-based rank (#1317) to a valid 0-based index into the visible
+// chain. Jump-to-rank edits clamp instead of erroring: 1 means "front", a
+// number past the end means "last", and garbage falls back to staying put.
+export function clampRankToIndex(toRank: number, length: number): number {
+  if (!Number.isFinite(toRank)) return -1
+  const i = Math.trunc(toRank) - 1
+  if (i < 0) return 0
+  return i > length - 1 ? length - 1 : i
+}
+
 /**
  * Whether a search query matches a logical-model group (#1056). The hay covers
  * everything the table can DISPLAY for the group: its label, canonical id, and
@@ -513,7 +590,7 @@ export function groupMatchesQuery(
     label: string
     members: Array<{
       platform: string; modelId: string; displayName: string
-      canonicalId?: string; source?: 'catalog' | 'custom'
+      canonicalId?: string; source?: 'catalog' | 'custom' | 'discovered'
       keyLabel?: string | null; endpointScope?: string | null
     }>
   },

@@ -70,6 +70,7 @@ export class AIHordeProvider extends BaseProvider {
    * bearer. A stored real horde key replaces the sentinel for higher priority. */
   keyless = true;
   private readonly baseUrl = 'https://oai.aihorde.net/v1';
+  override get apiBaseUrl(): string { return this.baseUrl; }
 
   /** Map the stored credential to the bearer we send upstream. The keyless flow
    * stores `'no-key'` (or nothing) for the anonymous case → send AI Horde's
@@ -92,7 +93,7 @@ export class AIHordeProvider extends BaseProvider {
       // applies to it as well — it can only ever lower what we send.
       max_tokens: Math.max(
         MIN_MAX_TOKENS,
-        resolveMaxTokens(this.platform, options?.max_tokens ?? DEFAULT_MAX_TOKENS) ?? DEFAULT_MAX_TOKENS,
+        resolveMaxTokens(this.platform, options?.max_tokens ?? DEFAULT_MAX_TOKENS, options?.contextBudget) ?? DEFAULT_MAX_TOKENS,
       ),
     };
     if (options?.temperature != null) body.temperature = options.temperature;
